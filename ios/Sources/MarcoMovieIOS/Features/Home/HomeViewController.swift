@@ -6957,6 +6957,10 @@ public final class HomeViewController: UIViewController,
         sitePill.onTap = { [weak self] in self?.presentSitePicker() }
         sitePill.menuProvider = { [weak self] in self?.makeQuickSiteMenu() }
 
+        // Simplified home: the source picker is the top-left header entry.
+        // It is inserted first in the left header stack (before the brand view).
+        leftHeaderStack.insertArrangedSubview(sitePill, at: 0)
+
         configPill.translatesAutoresizingMaskIntoConstraints = false
         configPill.accessibilityIdentifier = "marco.home.pill.config"
         configPill.setContentHuggingPriority(.required, for: .horizontal)
@@ -6969,7 +6973,6 @@ public final class HomeViewController: UIViewController,
         configPill.menuProvider = { [weak self] in self?.makeConfigCenterMenu() }
 
         rightPillsStack.addArrangedSubview(depotPill)
-        rightPillsStack.addArrangedSubview(sitePill)
         rightPillsStack.addArrangedSubview(configPill)
 
         let isPadIdiom = UIDevice.current.userInterfaceIdiom == .pad
@@ -7273,7 +7276,14 @@ public final class HomeViewController: UIViewController,
         UIDevice.current.userInterfaceIdiom == .pad ? 340.0 : 280.0
     }
 
+    /// Simplified home layout (Dec 2026): only the source-picker pill, category chips
+    /// and the poster grid are shown. Hero, continue-watching, curated shelves and
+    /// mounted libraries are excluded from the snapshot and treated as inactive.
+    /// Flip to `false` to restore the full home.
+    private static let isSimplifiedHomeLayout = true
+
     private var hasActiveHero: Bool {
+        guard !Self.isSimplifiedHomeLayout else { return false }
         let prefs = store.storage.preferences()
         return prefs.showHeroBanner && !heroSlides.isEmpty
     }
@@ -7385,18 +7395,20 @@ public final class HomeViewController: UIViewController,
             accessibilityLabel: depotA11y
         )
 
-        // 2. Source manager pill (ALWAYS visible, fixed title "源管理", crisp compact capsule without chevron)
+        // 2. Source pill：显示当前站点名（如“木偶”），点开弹出站点选择器；无站点时显示“未配置/选择片源”。
+        // The pill now lives in the left header stack; keep it hidden in Duo Outer
+        // posture, where the horizontal pills are routed away (same as the right pill container).
         let isPrivateSite = store.isPrivacySpaceUnlocked || (store.activeSite?.isEffectivelyPrivate == true)
         let siteName = store.activeSite?.name ?? (store.visibleAvailableSites().isEmpty ? "未配置" : "选择片源")
-        sitePill.isHidden = false
+        sitePill.isHidden = currentHomePostureSnapshot().isDuoOuter
         sitePill.configure(
             symbol: isPrivateSite ? "lock.fill" : "globe",
             normalSymbolColor: isPrivateSite ? MarcoColors.ratingGold : MarcoColors.primaryText,
             heroSymbolColor: isPrivateSite ? MarcoColors.ratingGold : .white,
-            title: "源管理",
+            title: siteName,
             overHero: overHero,
-            showsChevron: false,
-            accessibilityLabel: "源管理：当前 \(siteName)"
+            showsChevron: true,
+            accessibilityLabel: "切换片源，当前 \(siteName)"
         )
 
         // 3. Config Center / Netdisk pill (ALWAYS visible, fixed title "配置")
@@ -8281,7 +8293,8 @@ public final class HomeViewController: UIViewController,
                     case "comfortable":
                         cols = useRegularCols ? 4 : 2
                     default:
-                        cols = useRegularCols ? 5 : (containerWidth >= 260 ? 3 : 2)
+                        // Simplified home: 4 posters per row on iPhone (default density).
+                        cols = useRegularCols ? 5 : (containerWidth >= 260 ? 4 : 3)
                     }
                 }
                 let spacing: CGFloat = (posture.isPad || useRegularCols) ? 16 : (cols >= 4 ? 9 : 11)
@@ -10318,7 +10331,7 @@ public final class HomeViewController: UIViewController,
             lastHeroHorizontalOffsetX = 0
         }
 
-        if prefs.showHeroBanner && !heroSlides.isEmpty {
+        if hasActiveHero {
             if isDuoSplitStageActive {
                 refreshDuoSplitHeroSlide()
             } else {
@@ -10351,7 +10364,10 @@ public final class HomeViewController: UIViewController,
         let mountedEntries = store.mountedMediaLibraries()
 
         // Dynamic ordered sections driven by prefs.effectiveHomeSectionOrder() & prefs.homeSectionHidden
-        let orderedKeys = prefs.effectiveHomeSectionOrder()
+        // Simplified home: only "source_updates" is rendered (category chips + poster grid).
+        // Hero, continue-watching, curated shelves and mounted libraries are skipped here,
+        // so their `appendSection` cases below are never reached.
+        let orderedKeys = prefs.effectiveHomeSectionOrder().filter { $0 == "source_updates" }
         let isViewingAllCategory = (selectedCategoryId.isEmpty || selectedCategoryId == "all") && activeFilters.isEmpty
         var emittedKeys = Set<String>()
 
