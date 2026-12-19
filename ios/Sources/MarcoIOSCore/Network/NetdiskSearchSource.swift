@@ -93,32 +93,62 @@ public final class NetdiskSearchSource: @unchecked Sendable {
     // MARK: - Dead Share Filtering (PanSou search results)
 
     /// When true, netdisk search results are checked for dead shares before being shown.
-    /// A result is dropped only when its share link is definitively dead (the provider reports
-    /// the share as cancelled/expired/deleted, or it lists zero files). Network/auth/timeout
-    /// failures keep the result, so a flaky check never hides a good link.
+    /// Uses the PanSou server's own link detection API (`POST {origin}/api/check/links`),
+    /// which batch-checks share links server-side (with server caching) and reports
+    /// `ok` / `bad` / `locked` / `unsupported` / `uncertain` per link.
+    /// A result is dropped only when the server reports state "bad" (链接失效).
+    /// States "locked" (needs password), "unsupported" and "uncertain" are kept,
+    /// and any check failure keeps all results, so a flaky check never hides a good link.
     public static var isShareValidationEnabled = true
 
     /// Max search results validated per search call (bounds the added latency).
     private static let maxValidatedResults = 30
 
-    /// Substrings in a share-listing error that mean the share itself is gone.
-    private static let deadShareMarkers = [
-        "已失效", "已取消", "不存在", "已删除", "已过期", "链接失效",
-        "分享已取消", "分享不存在", "分享已失效", "分享链接已失效",
-        "原网盘分享链接已取消或已失效", "HTTP 404",
-    ]
+    /// One share link to send to the PanSou link detection API.
+    private struct ShareCheckItem: Hashable {
+        let diskType: String
+        let url: String
+        let password: String
+    }
 
-    /// Extracts the cloud share URLs behind a search-result video.
-    private static func shareUrls(of video: CmsVideo) -> [String] {
-        var urls: [String] = []
+    /// Maps a MarcoMovie provider key to the PanSou check API `disk_type`.
+    /// Returns nil for providers the check API does not cover (kept unfiltered).
+    private static func panSouDiskType(for provider: String) -> String? {
+        switch provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "quark": return "quark"
+        case "uc": return "uc"
+        case "ali", "aliyun", "alipan": return "aliyun"
+        case "baidu": return "baidu"
+        case "115": return "115"
+        case "xunlei", "xl", "thunder": return "xunlei"
+        case "tianyi", "ty", "189", "cloud189": return "tianyi"
+        case "yidong", "yd", "139", "caiyun", "mobile": return "mobile"
+        case "pan123", "123", "123pan": return "123"
+        default: return nil
+        }
+    }
+
+    /// Extracts the checkable share items behind a search-result video.
+    private static func checkItems(of video: CmsVideo) -> [ShareCheckItem] {
+        var items: [ShareCheckItem] = []
         var seen = Set<String>()
         func add(_ raw: String) {
             let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty,
-                  CloudShareUrlNormalizer.extendedCloudProviderForShare(t) != nil,
-                  seen.insert(t).inserted
+            guard !t.isEmpty, seen.insert(t).inserted,
+                  let provider = CloudShareUrlNormalizer.extendedCloudProviderForShare(t),
+                  let diskType = panSouDiskType(for: provider)
             else { return }
-            urls.append(t)
+            var password = ""
+            if let comps = URLComponents(string: t) {
+                for q in comps.queryItems ?? [] {
+                    if ["pwd", "password", "passcode"].contains(q.name.lowercased()),
+                       let v = q.value, !v.isEmpty
+                    {
+                        password = v
+                    }
+                }
+            }
+            items.append(ShareCheckItem(diskType: diskType, url: t, password: password))
         }
         add(video.id)
         for line in video.lines {
@@ -130,53 +160,70 @@ public final class NetdiskSearchSource: @unchecked Sendable {
                 add(u)
             }
         }
-        return urls
+        return items
     }
 
-    /// Returns true when a share link is alive, or when liveness cannot be determined
-    /// (network/auth/timeout). Returns false only for definitively-dead shares.
-    private static func isShareAlive(_ shareUrl: String) async -> Bool {
-        do {
-            let result = try await CloudShareClient.shared.listShare(rawUrl: shareUrl, cookieProvider: nil)
-            return !result.files.isEmpty
-        } catch {
-            let msg = error.localizedDescription
-            if deadShareMarkers.contains(where: { msg.contains($0) }) {
-                return false
+    /// Batch-checks share links against the PanSou server's link detection API.
+    /// Returns the set of URLs that are NOT dead (state != "bad"), or nil when the
+    /// check could not be performed at all (caller must keep everything then).
+    private func aliveUrls(items: [ShareCheckItem], origin: String, site: CmsSite) async -> Set<String>? {
+        guard !items.isEmpty else { return [] }
+        var itemsJson: [[String: Any]] = []
+        itemsJson.reserveCapacity(items.count)
+        for item in items {
+            var dict: [String: Any] = ["disk_type": item.diskType, "url": item.url]
+            if !item.password.isEmpty {
+                dict["password"] = item.password
             }
-            return true
+            itemsJson.append(dict)
         }
-    }
+        guard let body = try? JSONSerialization.data(withJSONObject: ["items": itemsJson]) else { return nil }
+        var headers = Self.requestHeaders(site: site, referer: origin)
+        headers["Content-Type"] = "application/json; charset=utf-8"
+        guard let responseBody = try? await performRequest(
+            url: "\(origin)/api/check/links",
+            method: "POST",
+            body: body,
+            headers: headers
+        ), let data = responseBody.data(using: .utf8),
+              let decoded = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let results = decoded["results"] as? [[String: Any]]
+        else { return nil }
 
-    /// Drops videos whose cloud share links are all definitively dead.
-    /// Validates the first `maxValidatedResults` videos concurrently; the rest pass through unfiltered.
-    /// Pass `skipValidation: true` when results come from an injected/fake fetcher (tests).
-    public static func filterDeadShares(_ videos: [CmsVideo], skipValidation: Bool = false) async -> [CmsVideo] {
-        guard isShareValidationEnabled, !skipValidation, !videos.isEmpty else { return videos }
-        let candidates = Array(videos.prefix(maxValidatedResults))
-        let rest = Array(videos.dropFirst(maxValidatedResults))
-
-        var uniqueUrls = Set<String>()
-        for video in candidates {
-            for u in shareUrls(of: video) {
-                uniqueUrls.insert(u)
-            }
-        }
         var alive = Set<String>()
-        await withTaskGroup(of: (String, Bool).self) { group in
-            for u in uniqueUrls {
-                group.addTask { (u, await Self.isShareAlive(u)) }
-            }
-            for await (u, ok) in group {
-                if ok { alive.insert(u) }
+        for r in results {
+            guard let url = r["url"] as? String, !url.isEmpty else { continue }
+            let state = (r["state"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if state != "bad" {
+                alive.insert(url)
             }
         }
+        return alive
+    }
+
+    /// Drops videos whose cloud share links are all reported "bad" by the PanSou
+    /// link detection API. Validates the first `maxValidatedResults` videos in one
+    /// batch request; the rest pass through unfiltered. When results come from an
+    /// injected/fake fetcher (tests) the check is skipped and everything is kept.
+    private func filterDeadShares(_ videos: [CmsVideo], origin: String, site: CmsSite) async -> [CmsVideo] {
+        guard Self.isShareValidationEnabled, customRequestFetcher == nil, !videos.isEmpty else { return videos }
+        let candidates = Array(videos.prefix(Self.maxValidatedResults))
+        let rest = Array(videos.dropFirst(Self.maxValidatedResults))
+
+        var items: [ShareCheckItem] = []
+        var seen = Set<ShareCheckItem>()
+        for video in candidates {
+            for item in Self.checkItems(of: video) where seen.insert(item).inserted {
+                items.append(item)
+            }
+        }
+        guard let alive = await aliveUrls(items: items, origin: origin, site: site) else { return videos }
 
         var kept: [CmsVideo] = []
         kept.reserveCapacity(candidates.count)
         for video in candidates {
-            let urls = shareUrls(of: video)
-            if urls.isEmpty || urls.contains(where: { alive.contains($0) }) {
+            let videoItems = Self.checkItems(of: video)
+            if videoItems.isEmpty || videoItems.contains(where: { alive.contains($0.url) }) {
                 kept.append(video)
             }
         }
@@ -349,9 +396,10 @@ public final class NetdiskSearchSource: @unchecked Sendable {
                 body: nil,
                 headers: Self.requestHeaders(site: site, referer: origin)
             ) {
-                videos = await Self.filterDeadShares(
+                videos = await filterDeadShares(
                     Self.parseSearchResponse(body, origin: origin, fallbackTitle: site.name),
-                    skipValidation: customRequestFetcher != nil
+                    origin: origin,
+                    site: site
                 )
             }
         }
@@ -407,7 +455,7 @@ public final class NetdiskSearchSource: @unchecked Sendable {
                     .replacingOccurrences(of: "{pg}", with: "\(safePage)")
                 if let body = try? await performRequest(url: target, method: "GET", body: nil, headers: headers) {
                     let results = Self.parseSearchResponse(body, origin: origin, fallbackTitle: trimmed)
-                    if !results.isEmpty { return await Self.filterDeadShares(results, skipValidation: customRequestFetcher != nil) }
+                    if !results.isEmpty { return await filterDeadShares(results, origin: origin, site: site) }
                 }
                 continue
             }
@@ -420,14 +468,14 @@ public final class NetdiskSearchSource: @unchecked Sendable {
                     : "\(endpoint)?kw=\(encodedKw)&q=\(encodedKw)&page=\(safePage)"
                 if let body = try? await performRequest(url: getUrl, method: "GET", body: nil, headers: headers) {
                     let results = Self.parseSearchResponse(body, origin: origin, fallbackTitle: trimmed)
-                    if !results.isEmpty { return await Self.filterDeadShares(results, skipValidation: customRequestFetcher != nil) }
+                    if !results.isEmpty { return await filterDeadShares(results, origin: origin, site: site) }
                 }
                 var postHeaders = headers
                 postHeaders["Content-Type"] = "application/json; charset=utf-8"
                 let jsonBody = try? JSONSerialization.data(withJSONObject: ["kw": trimmed, "page": safePage])
                 if let body = try? await performRequest(url: endpoint, method: "POST", body: jsonBody, headers: postHeaders) {
                     let results = Self.parseSearchResponse(body, origin: origin, fallbackTitle: trimmed)
-                    if !results.isEmpty { return await Self.filterDeadShares(results, skipValidation: customRequestFetcher != nil) }
+                    if !results.isEmpty { return await filterDeadShares(results, origin: origin, site: site) }
                 }
                 continue
             }
@@ -442,7 +490,7 @@ public final class NetdiskSearchSource: @unchecked Sendable {
             for url in probeGetUrls {
                 if let body = try? await performRequest(url: url, method: "GET", body: nil, headers: headers) {
                     let results = Self.parseSearchResponse(body, origin: origin, fallbackTitle: trimmed)
-                    if !results.isEmpty { return await Self.filterDeadShares(results, skipValidation: customRequestFetcher != nil) }
+                    if !results.isEmpty { return await filterDeadShares(results, origin: origin, site: site) }
                 }
             }
 
@@ -457,7 +505,7 @@ public final class NetdiskSearchSource: @unchecked Sendable {
                 headers: postHeaders
             ) {
                 let results = Self.parseSearchResponse(body, origin: origin, fallbackTitle: trimmed)
-                if !results.isEmpty { return await Self.filterDeadShares(results, skipValidation: customRequestFetcher != nil) }
+                if !results.isEmpty { return await filterDeadShares(results, origin: origin, site: site) }
             }
         }
         return []
